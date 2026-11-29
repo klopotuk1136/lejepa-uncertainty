@@ -6,6 +6,7 @@ Run from experiments/:
     python -m uncertainty.run --config uncertainty/configs/copula.yaml --run spiral --world mix=0.75 --seed 1337
     python -m uncertainty.run --config uncertainty/configs/copula.yaml --sweep          # every job in the config
     python -m uncertainty.run --config uncertainty/configs/copula.yaml --sweep --list   # only show what would run
+    python -m uncertainty.run --config uncertainty/configs/copula.yaml --sweep --evaluate-only
 
 A config names the world, the training settings, the runs (observer + encoder +
 objective) and a sweep (which runs, which world settings, which seeds). Training uses
@@ -17,6 +18,10 @@ Each run writes two files into the config's `out` folder:
                   plotting points (z, x, h)
 with <name> = <run>_<world tag>_seed=<seed>, e.g. spiral_copula_mix=0.75_seed=1337.
 A sweep skips runs whose .json already exists with the same number of training steps.
+
+--evaluate-only retrains nothing: it loads each saved run's encoder, reruns evaluate() with
+the config's current `evaluation` settings and overwrites the run's maps and scores. Use it
+after changing a readout or an evaluation setting.
 """
 
 import argparse
@@ -31,14 +36,13 @@ import numpy as np
 import torch
 import yaml
 
-from lejepa_id.data import sample_latents
 from lejepa_id.engine import train_and_evaluate
 from lejepa_id.metrics import compute_all_metrics, compute_recovery_metrics
 from lejepa_id.models import make_cnn_encoder, make_matched_encoder, make_mlp_encoder
 
 from .estimators import embed_observations
 from .evaluate import DEFAULTS, evaluate
-from .observers import make_observer, paper_renderer
+from .observers import make_observer, observer_of_saved_run, paper_renderer
 from .worlds import make_world
 
 
@@ -130,7 +134,7 @@ def train_2d(run_cfg, world, train_cfg, seed, device):
         metrics.update(delta=float("nan"), D_bound=float("nan"), approx_bound=float("nan"))
     metrics.update(final_align=log["align"][-1], final_sigreg=log["sigreg"][-1],
                    final_whiten=log["whiten"][-1], final_loss=log["total"][-1])
-    return encoder, observer, metrics, log, None
+    return encoder, observer, metrics, log, {}
 
 
 def reacher_data(world, cfg):
@@ -192,8 +196,21 @@ def train_reacher(run_cfg, world, cfg, seed, device):
                    train_mean=mean.tolist(), train_std=std.tolist())
 
     encoder = NormalizedEncoder(cnn, mean, std).to(device)
-    logged = (torch.from_numpy(img_t), torch.from_numpy(img_next))   # consecutive frames, uint8
-    return encoder, make_observer(run_cfg), metrics, log, logged
+    data = {"logged": (torch.from_numpy(img_t), torch.from_numpy(img_next)),   # consecutive frames, uint8
+            "labelled": (torch.from_numpy(img_ev), torch.from_numpy(z_ev))}     # the eval set, with its angles
+    return encoder, make_observer(run_cfg), metrics, log, data
+
+
+def reacher_frames(world, cfg):
+    """The frames evaluate() needs on Reacher, without training: this world's training pairs
+    (logged consecutive frames) and the paper's eval set (labelled frames), uint8."""
+    import run_reacher as rr
+
+    data_dir, eval_dir = reacher_data(world, cfg)
+    _, _, img_t, img_next, _, _, _ = rr.load_dataset(data_dir)
+    z_ev, img_ev, _, _ = rr.load_eval(eval_dir)
+    return {"logged": (torch.from_numpy(img_t), torch.from_numpy(img_next)),
+            "labelled": (torch.from_numpy(img_ev), torch.from_numpy(z_ev))}
 
 
 # =============================================================================
@@ -211,10 +228,10 @@ def run_one(cfg, run, world_settings, seed, device, steps=None):
 
     t0 = time.time()
     if run_cfg["observer"] == "reacher":
-        encoder, observer, metrics, log, logged = train_reacher(run_cfg, world, cfg, seed, device)
+        encoder, observer, metrics, log, data = train_reacher(run_cfg, world, cfg, seed, device)
     else:
-        encoder, observer, metrics, log, logged = train_2d(run_cfg, world, train_cfg, seed, device)
-    maps, scores = evaluate(encoder, observer, world, cfg.get("evaluation"), logged=logged)
+        encoder, observer, metrics, log, data = train_2d(run_cfg, world, train_cfg, seed, device)
+    maps, scores = evaluate(encoder, observer, world, cfg.get("evaluation"), **data)
 
     # plotting points: z, x, h for the world pictures (Reacher: the paper's eval set, no frames)
     if run_cfg["observer"] == "reacher":
@@ -232,6 +249,37 @@ def run_one(cfg, run, world_settings, seed, device, steps=None):
               "minutes": (time.time() - t0) / 60, **metrics, **scores,
               "evaluation": {**DEFAULTS, **(cfg.get("evaluation") or {})}}
     save(cfg["out"], name, result, log, encoder, maps, (z_plot, x_plot, h_plot))
+    print_summary(result)
+    return result
+
+
+# result keys that evaluate() writes (and older code wrote): replaced on re-evaluation
+SCORE_KEYS = ("rho: ", "R2: ", "linearization_error", "exact_recovery")
+
+
+def evaluate_saved(cfg, run, world_settings, seed, device):
+    """Re-evaluate a saved run without training: rebuild its encoder and observer, rerun
+    evaluate() with the config's current evaluation settings, overwrite maps and scores."""
+    run_cfg = cfg["runs"][run]
+    world = make_world({**cfg["world"], **world_settings})
+    name = run_name(run, world, seed)
+    print(f"\n=== re-evaluating {name}  ({world}) ===")
+    saved = torch.load(os.path.join(cfg["out"], name + ".pt"), map_location="cpu", weights_only=False)
+    plot = saved["plot"]
+
+    if run_cfg["observer"] == "reacher":
+        encoder = NormalizedEncoder(build_encoder(run_cfg, seed, device), torch.zeros(3), torch.ones(3))
+        observer, data = make_observer(run_cfg), reacher_frames(world, cfg)
+    else:
+        encoder = build_encoder(run_cfg, seed, device)
+        observer, data = observer_of_saved_run(run_cfg, plot["z"], plot["x"]), {}
+    encoder.load_state_dict(saved["encoder_state"])      # also Reacher's mean / std buffers
+    encoder.to(device)
+    maps, scores = evaluate(encoder, observer, world, cfg.get("evaluation"), **data)
+
+    result = {k: v for k, v in saved["result"].items() if not k.startswith(SCORE_KEYS)}
+    result.update(scores, evaluation={**DEFAULTS, **(cfg.get("evaluation") or {})})
+    save(cfg["out"], name, result, saved["log"], encoder, maps, (plot["z"], plot["x"], plot["h"]))
     print_summary(result)
     return result
 
@@ -262,10 +310,9 @@ def to_json(obj):
 
 
 def print_summary(r):
-    print(f"  identifiability R2(h->z) = {r['r2_hz']:.4f}   ({r['minutes']:.1f} min)")
-    for key in ("residual", "geometry", "residual + geometry", "step size + density excess"):
-        if f"rho: {key}" in r:
-            print(f"  rho {key:<28s} {r[f'rho: {key}']:+.3f}")
+    print(f"  identifiability R2(h->z) = {r['r2_hz']:.4f}   ({r['minutes']:.1f} min training)")
+    for key in ("residual", "residual + geometry", "residual + labelled geometry", "step size + density excess"):
+        print(f"  {key:<30s} rho {r[f'rho: {key}']:+.3f}   R2 {r[f'R2: {key}']:+.3f}")
 
 
 # =============================================================================
@@ -281,6 +328,8 @@ def main():
     ap.add_argument("--sweep", action="store_true", help="run every job in the config's sweep")
     ap.add_argument("--list", action="store_true", help="with --sweep: only list the jobs")
     ap.add_argument("--force", action="store_true", help="with --sweep: redo finished runs")
+    ap.add_argument("--evaluate-only", action="store_true",
+                    help="retrain nothing: re-evaluate the saved runs and overwrite their maps and scores")
     a = ap.parse_args()
 
     # the paper's training loop prints "R²"; Windows consoles default to a codepage without it
@@ -291,7 +340,19 @@ def main():
 
     if not a.sweep:
         world_settings = {k: yaml.safe_load(v) for k, v in (kv.split("=", 1) for kv in a.world)}
-        run_one(cfg, a.run, world_settings, a.seed, device, a.steps)
+        if a.evaluate_only:
+            evaluate_saved(cfg, a.run, world_settings, a.seed, device)
+        else:
+            run_one(cfg, a.run, world_settings, a.seed, device, a.steps)
+        return
+
+    if a.evaluate_only:
+        saved = [job for job in jobs(cfg) if os.path.exists(os.path.join(
+            cfg["out"], run_name(job[0], make_world({**cfg["world"], **job[1]}), job[2]) + ".pt"))]
+        print(f"{len(saved)} saved runs to re-evaluate ({len(jobs(cfg)) - len(saved)} of the sweep not saved)")
+        if not a.list:
+            for run, world_settings, seed in saved:
+                evaluate_saved(cfg, run, world_settings, seed, device)
         return
 
     steps = a.steps or cfg["training"].get("steps")

@@ -61,6 +61,7 @@ class CouplingFlow(Observer):
 
     @classmethod
     def from_saved(cls, z, x, n_layers):
+        """The flow whose layer signs reproduce saved points x = flow(z)."""
         z, x = torch.as_tensor(z[:2000]).float(), torch.as_tensor(x[:2000]).float()
         best_err, best_signs = float("inf"), None
         for code in range(2 ** n_layers):
@@ -128,8 +129,14 @@ def make_observer(cfg, seed=1337, device="cpu"):
     raise ValueError(f"unknown observer: {name}")
 
 
-def observer_from_saved_run(p):
-    """The observer of a saved 2-D run (a dict loaded from its .pt file)."""
-    if p["mixing"] in MIXINGS_2D:
-        return Mixing2D(p["mixing"])
-    return CouplingFlow.from_saved(p["z"], p["x"], p["n_layers"])
+def observer_of_saved_run(run_cfg, z, x):
+    """The observer of a saved 2-D run, checked against its saved points (z, x) = plot z, x.
+    A coupling flow's random weights depend on the device they were drawn on (CPU and GPU
+    draw different numbers for the same seed), so its signs are recovered from the points."""
+    observer = make_observer(run_cfg)
+    if isinstance(observer, CouplingFlow):
+        observer = CouplingFlow.from_saved(z, x, observer.n_layers)
+    err = (observer.observe(torch.as_tensor(z[:2000]).float()) - torch.as_tensor(x[:2000]).float()).abs().max().item()
+    if err > 1e-4:
+        raise ValueError(f"the rebuilt observer does not reproduce the saved observations (error {err:.1e})")
+    return observer

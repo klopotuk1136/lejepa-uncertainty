@@ -1,5 +1,5 @@
 """
-Pictures from saved results (uncertainty.run or uncertainty.reevaluate output). Nothing is
+Pictures from saved results (uncertainty.run output). Nothing is
 recomputed except the true noise used to colour the latent pictures.
 
     python -m uncertainty.plots world    results/uncertainty/copula/spiral_copula_mix=0.75_seed=1337.pt
@@ -37,13 +37,12 @@ from .worlds import make_world
 LABELS = {"residual": "residual alone",
           "geometry": "Jacobian alone",
           "residual + geometry": "residual + Jacobian",
-          "smoothed geometry": "smoothed Jacobian alone",
-          "residual + smoothed geometry": "residual + smoothed Jacobian",
-          "encoder-only geometry": "encoder-only Jacobian",
+          "labelled geometry": "labelled readout alone",
+          "residual + labelled geometry": "residual + labelled readout",
           "step size": "step size",
           "density excess": "density excess",
           "step size + density excess": "step size + density excess"}
-DEFAULT_PANELS = ["residual", "residual + geometry", "residual + smoothed geometry"]
+DEFAULT_PANELS = ["residual", "residual + geometry", "residual + labelled geometry"]
 
 
 def rank01(x):
@@ -136,7 +135,7 @@ def readouts_figure(saved, path, panels):
     z = maps["z"].numpy()
     shown = [("true noise", maps["true_noise"].numpy(), None)]
     n_seeds = 0
-    for key in [k for k in panels if k in maps]:          # e.g. Reacher has no smoothed Jacobian
+    for key in [k for k in panels if k in maps]:          # runs saved by older code lack newer readouts
         rho, n_seeds = seed_mean_rho(path, key)
         shown.append((LABELS.get(key, key), maps[key].numpy(), rho))
 
@@ -323,7 +322,7 @@ def main():
         elif a.kind == "readouts":
             fig = readouts_figure(saved, path, a.panels or DEFAULT_PANELS)
         else:
-            fig = reacher_figure(saved, a.panels or ["residual + geometry", "step size + density excess"])
+            fig = reacher_figure(saved, a.panels or ["residual + labelled geometry", "step size + density excess"])
         out = os.path.join(a.out, folder, os.path.basename(path)[:-3] + ".png")
         fig.savefig(out, dpi=160)
         plt.close(fig)

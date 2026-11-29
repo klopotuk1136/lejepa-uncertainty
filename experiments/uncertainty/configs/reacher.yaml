@@ -1,13 +1,14 @@
 # DMC Reacher from pixels in the copula world: the paper's Reacher experiment with its
 # transition replaced. z = the two joint angles (radians); the encoder sees 64x64 frames.
 #
-#   python -m uncertainty.checks reacher                                    # can this machine render?
 #   python -m uncertainty.run --config uncertainty/configs/reacher.yaml --sweep --list
 #   python -m uncertainty.run --config uncertainty/configs/reacher.yaml --sweep
+#   python -m uncertainty.run --config uncertainty/configs/reacher.yaml --sweep --evaluate-only
 #
 # Needs an OpenGL context: on the Windows server, run from a desktop (RDP) session, not
 # plain SSH. Each world's 200k training frames are rendered once and cached under
-# data_root/<world tag>; a sweep can be stopped and restarted.
+# data_root/<world tag>; a sweep can be stopped and restarted. The labelled readout uses the
+# paper's eval set (10k frames with their angles, data_root/eval) as labelled frames.
 
 out: results/uncertainty/reacher
 data_root: data/reacher
@@ -27,7 +28,6 @@ training:                    # the paper's Reacher settings
 evaluation:
   n_views: 128               # rendering is the cost: 1184 x 128 frames for the residual
   view_chunk: 16
-  n_smooth: 0                # a smoothed Jacobian would need 48x more renders
   fd_eps: 0.31               # finite-difference step through the renderer (radians): one noise
                              # step, sqrt(1 - 0.95^2). 0.1 (first server runs) moved the
                              # fingertip by 1-2 pixels, so J measured pixel steps.

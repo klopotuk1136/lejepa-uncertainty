@@ -1,9 +1,35 @@
+"""
+Estimators: the building blocks of the readouts. Each estimator returns one value per probe
+state; a readout (evaluate.READOUTS) is a sum of them and estimates log det Sigma*(z), the
+true noise, up to a constant.
+
+    residual            log det Sigma_hat            needs many next states of each probe state
+    geometry            -2 log|det J|, J = dh/dz     needs the observer (to differentiate z -> x -> h)
+    labelled_geometry   2 log|det B|,  B = dz/dh     needs labelled frames (frames with known z)
+    step_size           how far h moves per step     needs logged consecutive frames
+    density_excess      how much denser h is than a Gaussian    needs logged frames
+
+Why they work. Over one small noise step the encoder is close to linear, so the noise seen in
+the embedding is Sigma_hat = J Sigma* J^T, i.e.
+
+    log det Sigma* = log det Sigma_hat - 2 log|det J|      (identity A)
+
+residual + geometry uses J directly; residual + labelled geometry uses B ~ J^-1, fitted from
+labelled frames instead. With Gaussian latents, -2 log|det J| also equals 2 log p_h(h) + |z|^2
++ const (identity B, change of variables); density_excess measures this with the Gaussian
+fitted to h standing in for |z|.
+"""
+
 import numpy as np
 import torch
 from scipy.spatial import cKDTree
 from scipy.stats import gaussian_kde, multivariate_normal
 from torch.func import jacrev, vmap
 
+
+# =============================================================================
+# Embeddings and the Jacobian
+# =============================================================================
 
 @torch.no_grad()
 def embed_observations(encoder, x, chunk=4096):
@@ -42,27 +68,6 @@ def jacobian(encoder, observer, z, eps=0.1, chunk=4096):
     return torch.stack(columns, dim=-1)
 
 
-def smoothed_jacobian(encoder, observer, z, width, n_offsets=48, seed=0, eps=0.1):
-    """J averaged over a Gaussian window around each state: the mean of J(z + offset) over
-    n_offsets random offsets with standard deviation `width`. The same offsets are used for
-    every state. With width = one noise step it matches the scale the residual is measured on."""
-    g = torch.Generator().manual_seed(seed)
-    offsets = torch.randn(n_offsets, z.shape[1], generator=g) * width
-    return sum(jacobian(encoder, observer, z + o, eps=eps) for o in offsets) / n_offsets
-
-
-def encoder_jacobian(encoder, x, chunk=4096):
-    """dh/dx of the encoder alone, at observations x. Only square when x has the same size
-    as h (the 2-D worlds). Needs no access to how x was made."""
-    device = next(encoder.parameters()).device
-    x = x.to(device)
-
-    def h_of_x(one_x):
-        return encoder(one_x.unsqueeze(0)).squeeze(0)
-    return torch.cat([vmap(jacrev(h_of_x))(x[i:i + chunk]).detach().cpu()
-                      for i in range(0, len(x), chunk)])
-
-
 def residual_covariance(h_views):
     """Sigma_hat for each probe state: the covariance of the embeddings of its next states.
     h_views: (n_views, n_probe, d)  ->  (n_probe, d, d)."""
@@ -70,17 +75,55 @@ def residual_covariance(h_views):
     return torch.einsum("vpi,vpj->pij", centred, centred) / (len(h_views) - 1)
 
 
-# Estimators: each returns a map, one estimate of log det Sigma* per probe state
+def labelled_jacobian(h_probe, sigma_hat, h_labels, z_labels, min_frames=30, chunk=64):
+    """B = dz/dh at each probe state (~ J^-1), from labelled frames: frames whose true state z
+    is known, as when physical state is read out of frozen embeddings.
+
+    At each probe embedding h_p, a weighted linear fit z ~ z_hat + B (h - h_p) over the
+    labelled frames. The weights are Gaussian in h with covariance Sigma_hat (one noise step,
+    the scale the residual is measured on); where fewer than about `min_frames` frames lie that
+    close, the window is widened until the min_frames-th nearest frame sits at two window
+    widths. The labels are single frames, not transitions: they carry no noise information and
+    only fix the units of z.
+
+    h_probe (n, d), sigma_hat (n, d, d), h_labels (m, d), z_labels (m, d)  ->  B (n, d, d), float64.
+    """
+    hp, S, hl, zl = (torch.as_tensor(a).detach().cpu().double() for a in (h_probe, sigma_hat, h_labels, z_labels))
+    ridge = 1e-9 * torch.eye(hp.shape[1] + 1, dtype=torch.float64)
+    Bs = []
+    for i in range(0, len(hp), chunk):
+        diff = hl[None] - hp[i:i + chunk, None]                                         # (c, m, d)
+        m2 = torch.einsum("cmi,cij,cmj->cm", diff, torch.linalg.inv(S[i:i + chunk]), diff)  # Mahalanobis^2
+        widen = torch.clamp(torch.kthvalue(m2, min_frames, dim=1).values / 4.0, min=1.0)
+        w = torch.exp(-0.5 * m2 / widen[:, None])
+        X = torch.cat([torch.ones_like(diff[..., :1]), diff], dim=-1)                   # (c, m, 1 + d)
+        XtWX = torch.einsum("cm,cmi,cmj->cij", w, X, X)
+        XtWz = torch.einsum("cm,cmi,mj->cij", w, X, zl)
+        beta = torch.linalg.solve(XtWX + ridge, XtWz)                                   # (c, 1 + d, d)
+        Bs.append(beta[:, 1:, :].transpose(1, 2))                                       # B[a, b] = dz_a / dh_b
+    return torch.cat(Bs)
+
+
+# =============================================================================
+# Estimators: one estimate per probe state
+# =============================================================================
 
 def residual(sigma_hat):
-    """2 log tr Sigma_hat. Needs: next states sampled from each probe state."""
-    return 2 * torch.log(sigma_hat.diagonal(dim1=-2, dim2=-1).sum(-1))
+    """log det Sigma_hat: the noise as seen in the embedding. Needs: next states sampled
+    from each probe state (a simulator)."""
+    return torch.linalg.slogdet(sigma_hat.double())[1]
 
 
 def geometry(J):
     """-2 log|det J|: large where the encoder squeezes. Needs: J of the full map z -> h.
     float64: where the encoder folds space, det J is so small that float32 rounds it to 0."""
     return -2 * torch.linalg.slogdet(J.double())[1]
+
+
+def labelled_geometry(B):
+    """2 log|det B|, B = dz/dh fitted on labelled frames: the same squeeze as geometry, without
+    differentiating through the observer."""
+    return 2 * torch.linalg.slogdet(B.double())[1]
 
 
 def step_size(h_t, h_next, h_probe, k=200):
