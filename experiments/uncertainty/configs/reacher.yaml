@@ -31,6 +31,7 @@ evaluation:
   fd_eps: 0.31               # finite-difference step through the renderer (radians): one noise
                              # step, sqrt(1 - 0.95^2). 0.1 (first server runs) moved the
                              # fingertip by 1-2 pixels, so J measured pixel steps.
+  n_head_states: 20000       # variance head: 3 renders per state (the state + two next states)
 
 runs:
   reacher: {observer: reacher, encoder: cnn, lamb: 1.0e-3}

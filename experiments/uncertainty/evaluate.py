@@ -5,7 +5,8 @@ true noise.
     maps, scores = evaluate(encoder, observer, world, settings, logged=None, labelled=None)
 
 maps   one value per probe state (the disc |z| <= 3 of a 40 x 40 grid, 1184 states):
-       true_noise (log det Sigma*), every readout, plus z, h, Sigma_hat, J and B
+       true_noise (log det Sigma*), every readout, plus z, h, Sigma_hat, J, B, and
+       Sigma_head and B_head (the variance head's covariance, and B fitted with it as window)
 scores per readout: Spearman rho and R^2 (offset free) against the true noise, on the whole
        probe disc ("rho: <readout>") and on each inner disc ("rho: <readout> [|z|<=2]");
        plus linearization_error, a check of the identity the Jacobian readouts rest on
@@ -33,6 +34,9 @@ DEFAULTS = {
     "label_frames": 30,      # labelled frames the readout's window holds at least
     "n_logged": 100_000,     # logged frames for step_size and density_excess
     "k_neighbours": 200,     # logged frames averaged per probe state by step_size
+    "n_head_states": 100_000,  # states the variance head trains on, two next states each
+    "head_hidden": 128,      # width of the variance head's two hidden layers
+    "head_steps": 5000,      # Adam steps (batch 1024) for the variance head
 }
 
 # Readouts that get a map and a score. Each is a sum of estimator maps.
@@ -45,6 +49,10 @@ READOUTS = {
     "step size": ["step_size"],
     "density excess": ["density_excess"],
     "step size + density excess": ["step_size", "density_excess"],
+    # the variance head in place of the residual; its labelled readout uses Sigma_head as window
+    "variance head": ["variance_head"],
+    "variance head + geometry": ["variance_head", "geometry"],
+    "variance head + labelled geometry": ["variance_head", "labelled_geometry_head"],
 }
 
 
@@ -111,6 +119,22 @@ def evaluate(encoder, observer, world, settings=None, logged=None, labelled=None
     B = est.labelled_jacobian(h, maps["sigma_hat"], h_labels, z_labels, s["label_frames"])
     parts["labelled_geometry"] = est.labelled_geometry(B)
     maps["B"] = B.float()
+
+    # variance head: Sigma_hat learned on the frozen encoder from two next states of many
+    # states, instead of many next states of each probe state (drawn after everything above)
+    z_states = world.sample_states(s["n_head_states"])
+    z_pair = world.sample_next(z_states, 2)                                          # (2, n, d)
+    h_states = est.embed_states(encoder, observer, z_states)
+    h_pair = est.embed_states(encoder, observer, z_pair.reshape(-1, z_pair.shape[-1]))
+    device = next(encoder.parameters()).device
+    head = est.fit_variance_head(h_states.to(device), h_pair.reshape(2, len(z_states), -1).to(device),
+                                 s["head_hidden"], s["head_steps"])
+    with torch.no_grad():
+        maps["sigma_head"] = head(h.to(device)).cpu()
+    parts["variance_head"] = est.residual(maps["sigma_head"])
+    B_head = est.labelled_jacobian(h, maps["sigma_head"], h_labels, z_labels, s["label_frames"])
+    parts["labelled_geometry_head"] = est.labelled_geometry(B_head)
+    maps["B_head"] = B_head.float()
 
     scores = score(maps, parts, s)
     scores["linearization_error"] = linearization_error(maps["sigma_hat"], maps["J"], world.true_noise(z))

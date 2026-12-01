@@ -4,6 +4,8 @@ state; a readout (evaluate.READOUTS) is a sum of them and estimates log det Sigm
 true noise, up to a constant.
 
     residual            log det Sigma_hat            needs many next states of each probe state
+    (variance head)     log det Sigma_head           needs two next states of many states: residual()
+                                                     of the covariance a head on the frozen encoder predicts
     geometry            -2 log|det J|, J = dh/dz     needs the observer (to differentiate z -> x -> h)
     labelled_geometry   2 log|det B|,  B = dz/dh     needs labelled frames (frames with known z)
     step_size           how far h moves per step     needs logged consecutive frames
@@ -33,13 +35,13 @@ from torch.func import jacrev, vmap
 
 @torch.no_grad()
 def embed_observations(encoder, x, chunk=4096):
-    """h = encoder(x), in chunks so large batches fit in memory. Returns a CPU tensor."""
+    """h = encoder(x)"""
     device = next(encoder.parameters()).device
     return torch.cat([encoder(x[i:i + chunk].to(device)).cpu() for i in range(0, len(x), chunk)])
 
 
 def embed_states(encoder, observer, z, chunk=4096):
-    """h = encoder(observe(z)), observing one chunk at a time (rendering is slow and big)."""
+    """h = encoder(observe(z))"""
     device = next(encoder.parameters()).device
     return torch.cat([embed_observations(encoder, observer.observe(z[i:i + chunk].to(device)))
                       for i in range(0, len(z), chunk)])
@@ -75,7 +77,7 @@ def residual_covariance(h_views):
     return torch.einsum("vpi,vpj->pij", centred, centred) / (len(h_views) - 1)
 
 
-def labelled_jacobian(h_probe, sigma_hat, h_labels, z_labels, min_frames=30, chunk=64):
+def labelled_jacobian(h_probe, sigma_hat, h_labels, z_labels, min_frames=30):
     """B = dz/dh at each probe state (~ J^-1), from labelled frames: frames whose true state z
     is known, as when physical state is read out of frozen embeddings.
 
@@ -85,23 +87,105 @@ def labelled_jacobian(h_probe, sigma_hat, h_labels, z_labels, min_frames=30, chu
     close, the window is widened until the min_frames-th nearest frame sits at two window
     widths. The labels are single frames, not transitions: they carry no noise information and
     only fix the units of z.
-
-    h_probe (n, d), sigma_hat (n, d, d), h_labels (m, d), z_labels (m, d)  ->  B (n, d, d), float64.
     """
-    hp, S, hl, zl = (torch.as_tensor(a).detach().cpu().double() for a in (h_probe, sigma_hat, h_labels, z_labels))
+    
+    
+    hp = torch.as_tensor(h_probe).detach().cpu().double()
+    S = torch.as_tensor(sigma_hat).detach().cpu().double()
+    hl = torch.as_tensor(h_labels).detach().cpu().double()
+    zl = torch.as_tensor(z_labels).detach().cpu().double()
+
     ridge = 1e-9 * torch.eye(hp.shape[1] + 1, dtype=torch.float64)
-    Bs = []
-    for i in range(0, len(hp), chunk):
-        diff = hl[None] - hp[i:i + chunk, None]                                         # (c, m, d)
-        m2 = torch.einsum("cmi,cij,cmj->cm", diff, torch.linalg.inv(S[i:i + chunk]), diff)  # Mahalanobis^2
-        widen = torch.clamp(torch.kthvalue(m2, min_frames, dim=1).values / 4.0, min=1.0)
-        w = torch.exp(-0.5 * m2 / widen[:, None])
-        X = torch.cat([torch.ones_like(diff[..., :1]), diff], dim=-1)                   # (c, m, 1 + d)
-        XtWX = torch.einsum("cm,cmi,cmj->cij", w, X, X)
-        XtWz = torch.einsum("cm,cmi,mj->cij", w, X, zl)
-        beta = torch.linalg.solve(XtWX + ridge, XtWz)                                   # (c, 1 + d, d)
-        Bs.append(beta[:, 1:, :].transpose(1, 2))                                       # B[a, b] = dz_a / dh_b
-    return torch.cat(Bs)
+    diff = hl[None] - hp[:, None]                                                       # (n, m, d)
+    m2 = torch.einsum("nmi, nij, nmj -> nm", diff, torch.linalg.inv(S), diff)               # Mahalanobis^2
+    widen = torch.clamp(torch.kthvalue(m2, min_frames, dim=1).values / 4.0, min=1.0)
+    w = torch.exp(-0.5 * m2 / widen[:, None])
+    X = torch.cat([torch.ones_like(diff[..., :1]), diff], dim=-1)                       # (n, m, 1 + d)
+    XtWX = torch.einsum("nm,nmi,nmj->nij", w, X, X)
+    XtWz = torch.einsum("nm,nmi,mj->nij", w, X, zl)
+    beta = torch.linalg.solve(XtWX + ridge, XtWz)                                       # (n, 1 + d, d)
+    return beta[:, 1:, :].transpose(1, 2)                                               # B[a, b] = dz_a / dh_b
+
+
+# =============================================================================
+# Variance head: Sigma_hat learned on top of the frozen encoder
+# =============================================================================
+
+class VarianceHead(torch.nn.Module):
+    """Sigma(h): a small MLP on a frozen embedding h that predicts the covariance of the next
+    state's embedding, Cov(h(z') | z), at h = h(z).
+
+    The MLP outputs the entries of a lower-triangular L, its diagonal as logs, and
+    Sigma = L L^T: always positive definite. Inputs are standardised with the training
+    embeddings' mean and std (buffers), so whitened or InfoNCE embeddings work too.
+    """
+
+    def __init__(self, d, hidden=128):
+        super().__init__()
+        self.d = d
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(d, hidden), torch.nn.SiLU(),
+            torch.nn.Linear(hidden, hidden), torch.nn.SiLU(),
+            torch.nn.Linear(hidden, d * (d + 1) // 2))
+        rows, cols = torch.tril_indices(d, d)
+        self.register_buffer("rows", rows, persistent=False)
+        self.register_buffer("cols", cols, persistent=False)
+        self.register_buffer("h_mean", torch.zeros(d))
+        self.register_buffer("h_std", torch.ones(d))
+
+    def cholesky(self, h):
+        out = self.net((h - self.h_mean) / self.h_std)
+        L = out.new_zeros(len(h), self.d, self.d)
+        L[:, self.rows, self.cols] = out
+        return torch.tril(L, -1) + torch.diag_embed(torch.diagonal(L, dim1=1, dim2=2).exp())
+
+    def forward(self, h):
+        L = self.cholesky(h)
+        return L @ L.transpose(1, 2)
+
+
+def gaussian_nll(L, y):
+    """Mean of -log N(y; 0, L L^T) over the batch, without the constant."""
+    white = torch.linalg.solve_triangular(L, y.unsqueeze(-1), upper=False).squeeze(-1)    # L^-1 y
+    return (torch.diagonal(L, dim1=1, dim2=2).log().sum(1) + 0.5 * (white ** 2).sum(1)).mean()
+
+
+def fit_variance_head(h_states, h_next_pair, hidden=128, steps=5000, batch=1024, lr=1e-3):
+    """Train a VarianceHead on the frozen embeddings of many states and two next states of each.
+
+    h_states (n, d): h(z) of each state; h_next_pair (2, n, d): h(z'_1), h(z'_2) of two next
+    states drawn independently from it (the pairs LeJEPA trains on in 2-D). The two share the
+    mean E[h(z') | z], so their difference has mean zero whatever the drift, and covariance
+    2 Cov(h(z') | z). The head is therefore trained by Gaussian NLL on
+    y = (h(z'_1) - h(z'_2)) / sqrt 2 ~ N(0, Sigma(h(z))), with no mean head.
+
+    It is conditioned on the state's own embedding h(z), not on one of the two next states:
+    given z'_1, z'_2 is pulled back towards the mean (E[z'_2 | z'_1] = rho^2 z'_1 for the
+    Gaussian step), and the drift would come back.
+
+    Returns the head in eval mode, on the device of h_states.
+    """
+    y = (h_next_pair[0] - h_next_pair[1]) / 2 ** 0.5
+    head = VarianceHead(h_states.shape[1], hidden).to(h_states.device)
+    head.h_mean.copy_(h_states.mean(0))
+    head.h_std.copy_(h_states.std(0).clamp_min(1e-8))
+    last = head.net[-1]                      # start from the best constant diagonal Sigma
+    with torch.no_grad():
+        last.weight.zero_()
+        last.bias.zero_()
+        last.bias[head.rows == head.cols] = 0.5 * torch.log((y ** 2).mean(0))
+
+    opt = torch.optim.Adam(head.parameters(), lr=lr)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
+    with torch.enable_grad():                # also when evaluate() is called under no_grad
+        for _ in range(steps):
+            i = torch.randint(len(y), (batch,), device=y.device)
+            loss = gaussian_nll(head.cholesky(h_states[i]), y[i])
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            schedule.step()
+    return head.eval()
 
 
 # =============================================================================

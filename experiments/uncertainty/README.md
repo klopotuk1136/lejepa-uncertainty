@@ -42,6 +42,7 @@ log det Σ* = log det Σ̂ − 2 log|det J|.
 | readout | needs | idea |
 |---|---|---|
 | `residual` | many next states from the same state (a simulator) | log det Σ̂, the spread of the next state's embedding |
+| `variance head` | two next states from each of many states | log det Σ_head: a small MLP on the frozen encoder maps h(z) to Σ̂, trained by Gaussian NLL on h(z′₁) − h(z′₂). The two share the drift, so the difference has mean zero and no mean head is needed |
 | `geometry` | the observation function (to differentiate z → x → h) | −2 log\|det J\|: how much the encoder squeezes space around z |
 | `labelled geometry` | labelled frames (frames with known z) | 2 log\|det B\|, B = dz/dh from a local linear fit z ≈ ẑ + B(h − h_p) on the labelled frames near each probe state; B ≈ J⁻¹ |
 | `step size` | a log of consecutive frames | how far the embedding moves per step near z |
@@ -49,7 +50,9 @@ log det Σ* = log det Σ̂ − 2 log|det J|.
 
 Combinations are sums: `residual + geometry`, `residual + labelled geometry` (no derivative
 through the observer; the labels fix only the units of z, they carry no noise information),
-`step size + density excess` (needs neither a simulator nor the mixing).
+`step size + density excess` (needs neither a simulator nor the mixing),
+`variance head + geometry` and `variance head + labelled geometry` (the head's Σ also sets
+the labelled readout's window, so no step uses more than two next states per state).
 Scores: Spearman ρ and R² (offset free) against log det Σ*, on the probe states (a 40×40
 grid on [−3, 3]², inside the disc |z| ≤ 3), and again on the inner disc |z| ≤ 2 (keys
 ending in `[|z|<=2]`). Diagnostic: `linearization_error` (‖Σ̂ − J Σ* Jᵀ‖ / ‖Σ̂‖).
@@ -93,7 +96,7 @@ they are drawn from the world.
 `linearization_error`), training curves.
 
 `<same name>.pt`: `result` (the json contents), `encoder_state`, `maps` (z, h, true_noise,
-every readout, sigma_hat, J and B on the probe states), `plot` (100k points z, x, h;
+every readout, sigma_hat, J, B, sigma_head and B_head on the probe states), `plot` (100k points z, x, h;
 Reacher: the 10k eval frames' z and h).
 
 ## Adding things

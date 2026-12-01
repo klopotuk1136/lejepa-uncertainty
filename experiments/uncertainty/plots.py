@@ -41,7 +41,10 @@ LABELS = {"residual": "residual alone",
           "residual + labelled geometry": "residual + labelled readout",
           "step size": "step size",
           "density excess": "density excess",
-          "step size + density excess": "step size + density excess"}
+          "step size + density excess": "step size + density excess",
+          "variance head": "variance head alone",
+          "variance head + geometry": "variance head + Jacobian",
+          "variance head + labelled geometry": "variance head + labelled readout"}
 DEFAULT_PANELS = ["residual", "residual + geometry", "residual + labelled geometry"]
 
 

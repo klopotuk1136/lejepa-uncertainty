@@ -311,7 +311,8 @@ def to_json(obj):
 
 def print_summary(r):
     print(f"  identifiability R2(h->z) = {r['r2_hz']:.4f}   ({r['minutes']:.1f} min training)")
-    for key in ("residual", "residual + geometry", "residual + labelled geometry", "step size + density excess"):
+    for key in ("residual", "residual + geometry", "residual + labelled geometry", "step size + density excess",
+                "variance head", "variance head + labelled geometry"):
         print(f"  {key:<30s} rho {r[f'rho: {key}']:+.3f}   R2 {r[f'R2: {key}']:+.3f}")
 
 
